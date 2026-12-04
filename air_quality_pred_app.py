@@ -11,13 +11,22 @@ st.set_page_config(page_title="Prognoza PM2.5", page_icon="🌫️", layout="wid
 st.title("Prognoza jakości powietrza (PM2.5) dla miasta Poznania")
 st.caption("Prognoza jest wykonywana rekurencyjnie, dlatego przewidywane wartości mogą różnić się od rzeczywistych pomiarów.")
 
-STACJA_GIOS_SENSOR_ID = 26997
+# Stacje GIOŚ w kolejności: podstawowa, potem zapasowe.
+# typ "sensor": id = identyfikator stanowiska PM2,5 (używany bezpośrednio)
+# typ "stacja": id = identyfikator stacji (stanowisko PM2,5 jest wyszukiwane automatycznie)
+STACJE_GIOS = [
+    {"nazwa": "ul. Szwajcarska", "typ": "sensor", "id": 26997},
+    {"nazwa": "ul. Hetmańska", "typ": "sensor", "id": 32700},      # stacja 10148
+    {"nazwa": "ul. Dąbrowskiego", "typ": "sensor", "id": 20176},   # stacja 944
+]
+MAX_WIEK_DANYCH_H = 6    # starsze dane uznajemy za brak danych
+MIN_POMIAROW_24H = 12    # minimum pomiarów z ostatniej doby, potrzebnych do cechy lag24
 
 LAT = 52.390879
 LON = 16.998053
 
+GIOS_API = "https://api.gios.gov.pl/pjp-api/v1/rest"
 
-import os
 
 @st.cache_resource
 def wczytaj_model():
@@ -30,7 +39,7 @@ def wczytaj_model():
 model, features_lista = wczytaj_model()
 
 # pobieranie danych pogodowych
-@st.cache_data(ttl=3600)  
+@st.cache_data(ttl=3600)
 def pobierz_prognoze_pogody(lat, lon, dni_wstecz=2, dni_wprzod=7):
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
@@ -57,17 +66,18 @@ def pobierz_prognoze_pogody(lat, lon, dni_wstecz=2, dni_wprzod=7):
     })
     return df
 
-# pobieranie danych z gios
+# pobieranie danych z GIOŚ
 @st.cache_data(ttl=3600)
 def pobierz_ostatnie_pm25(sensor_id):
-    url = f"https://api.gios.gov.pl/pjp-api/v1/rest/data/getData/{sensor_id}"
+    url = f"{GIOS_API}/data/getData/{sensor_id}"
     r = requests.get(url, timeout=15)
     r.raise_for_status()
     dane = r.json()
     wartosci = dane.get("Lista danych pomiarowych", dane.get("values", []))
+    if not wartosci:
+        return pd.DataFrame(columns=["Data", "pm25"])
     df = pd.DataFrame(wartosci)
 
-  
     kol_data = "Data" if "Data" in df.columns else "date"
     kol_wart = "Wartość" if "Wartość" in df.columns else "value"
 
@@ -77,8 +87,78 @@ def pobierz_ostatnie_pm25(sensor_id):
     return df[["Data", "pm25"]]
 
 
-# cechy z trenowania modelu
+def _znajdz_liste(dane):
+    """Zwraca listę słowników z odpowiedzi API (niezależnie od dokładnej nazwy klucza)."""
+    if isinstance(dane, list):
+        return dane
+    for klucz, wartosc in dane.items():
+        if "lista" in klucz.lower() and isinstance(wartosc, list):
+            return wartosc
+    for wartosc in dane.values():
+        if isinstance(wartosc, list) and wartosc and isinstance(wartosc[0], dict):
+            return wartosc
+    return []
 
+
+@st.cache_data(ttl=86400)
+def znajdz_sensor_pm25(stacja_id):
+    """Zwraca ID stanowiska PM2,5 na danej stacji albo None, jeśli stacja go nie ma."""
+    r = requests.get(f"{GIOS_API}/station/sensors/{stacja_id}", timeout=15)
+    r.raise_for_status()
+    for stanowisko in _znajdz_liste(r.json()):
+        tekst = " ".join(str(v) for v in stanowisko.values()).upper().replace(",", ".")
+        if "PM2.5" in tekst:
+            for klucz, wartosc in stanowisko.items():
+                if "identyfikator stanowiska" in klucz.lower() or klucz.lower() in ("id", "sensorid"):
+                    return int(wartosc)
+    return None
+
+
+def pobierz_pm25_z_zapasem(stacje, max_wiek_h, min_pomiarow_24h):
+    """Próbuje kolejnych stacji, aż któraś dostarczy świeże i wystarczające dane.
+    Zwraca (dane, nazwa użytej stacji, lista powodów odrzucenia pozostałych)."""
+    powody = []
+    teraz_pl = pd.Timestamp.now(tz="Europe/Warsaw").tz_localize(None)
+
+    for stacja in stacje:
+        nazwa = stacja["nazwa"]
+        try:
+            if stacja["typ"] == "sensor":
+                sensor_id = stacja["id"]
+            else:
+                sensor_id = znajdz_sensor_pm25(stacja["id"])
+            if sensor_id is None:
+                powody.append(f"{nazwa}: brak stanowiska PM2,5")
+                continue
+            df = pobierz_ostatnie_pm25(sensor_id)
+        except Exception as e:
+            powody.append(f"{nazwa}: błąd pobierania ({type(e).__name__})")
+            continue
+
+        if df.empty:
+            powody.append(f"{nazwa}: brak pomiarów")
+            continue
+
+        daty = df["Data"]
+        if getattr(daty.dt, "tz", None) is not None:
+            daty = daty.dt.tz_convert("Europe/Warsaw").dt.tz_localize(None)
+
+        wiek_h = (teraz_pl - daty.max()).total_seconds() / 3600
+        if wiek_h > max_wiek_h:
+            powody.append(f"{nazwa}: ostatni pomiar sprzed {wiek_h:.0f} h")
+            continue
+
+        liczba_24h = int((daty >= teraz_pl - pd.Timedelta(hours=24)).sum())
+        if liczba_24h < min_pomiarow_24h:
+            powody.append(f"{nazwa}: tylko {liczba_24h} pomiarów z ostatniej doby")
+            continue
+
+        return df, nazwa, powody
+
+    return pd.DataFrame(columns=["Data", "pm25"]), None, powody
+
+
+# cechy z trenowania modelu
 def przygotuj_cechy(df_pogoda):
     d = df_pogoda.copy().sort_values("Data").reset_index(drop=True)
 
@@ -89,7 +169,7 @@ def przygotuj_cechy(df_pogoda):
     d["fwr_roll24"]  = d["fwr_predkosc_wiatru"].rolling(24, min_periods=1).mean()
     d["temp_roll24"] = d["temp_powietrza"].rolling(24, min_periods=1).mean()
     d["cisza_24h"]   = (d["fwr_predkosc_wiatru"] < 2).rolling(24, min_periods=1).sum()
-    
+
     d["Rok"] = d["Data"].dt.year
     d["Miesiac"] = d["Data"].dt.month
     d["Dzien"] = d["Data"].dt.day
@@ -105,8 +185,7 @@ def przygotuj_cechy(df_pogoda):
     d["DzienTyg_cos"] = np.cos(2 * np.pi * d["Dzien_Tygodnia"] / 7)
     return d
 
-# prognoza za pomoca rekurencji
-
+# prognoza za pomocą rekurencji
 def prognozuj(model, features_lista, df_cechy, df_pm25_historyczne):
     historia_pm25 = df_pm25_historyczne.set_index("Data")["pm25"].to_dict()
 
@@ -127,8 +206,7 @@ def prognozuj(model, features_lista, df_cechy, df_pm25_historyczne):
 
     return pd.DataFrame(wyniki)
 
-# sidebar z ustawieniami i odswiezaniem
-
+# sidebar z ustawieniami i odświeżaniem
 with st.sidebar:
     st.header("Ustawienia")
     dni = st.slider("Ilość dni", 1, 7, 7)
@@ -139,27 +217,34 @@ if odswiez:
     st.cache_data.clear()
 
 # pobieranie danych
-
 with st.spinner("Pobieranie danych pogodowych..."):
     df_pogoda = pobierz_prognoze_pogody(LAT, LON, dni_wprzod=dni)
 
 with st.spinner("Pobieranie ostatnich pomiarów PM2.5..."):
-    try:
-        df_pm25_hist = pobierz_ostatnie_pm25(STACJA_GIOS_SENSOR_ID)
-        pm25_ok = len(df_pm25_hist) > 0
-    except Exception as e:
-        st.warning(f"Nie udało się pobrać danych PM2.5 z GIOŚ: {e}")
-        df_pm25_hist = pd.DataFrame(columns=["Data", "pm25"])
-        pm25_ok = False
+    df_pm25_hist, stacja_pm25, uwagi_stacji = pobierz_pm25_z_zapasem(
+        STACJE_GIOS, MAX_WIEK_DANYCH_H, MIN_POMIAROW_24H
+    )
+    pm25_ok = stacja_pm25 is not None
 
-if not pm25_ok:
+if pm25_ok:
+    if stacja_pm25 != STACJE_GIOS[0]["nazwa"]:
+        st.warning(
+            f"Stacja podstawowa ({STACJE_GIOS[0]['nazwa']}) nie dostarczyła aktualnych danych, "
+            f"użyto pomiarów ze stacji zapasowej: {stacja_pm25}."
+        )
+    st.caption(f"Źródło pomiarów PM2,5: GIOŚ, Poznań {stacja_pm25}")
+else:
     st.error(
-        "Brak świeżych danych PM2.5 do policzenia cechy lag24. "
+        "Żadna ze stacji GIOŚ nie dostarczyła aktualnych danych PM2.5 do policzenia cechy lag24. "
         "Prognoza może być mniej dokładna dla pierwszych 24h."
     )
+    with st.expander("Szczegóły"):
+        for powod in uwagi_stacji:
+            st.write(powod)
 
 df_cechy = przygotuj_cechy(df_pogoda)
-teraz = pd.Timestamp.now().floor("h")
+# czas lokalny (serwery Streamlit Cloud zwykle działają w UTC)
+teraz = pd.Timestamp.now(tz="Europe/Warsaw").tz_localize(None).floor("h")
 df_cechy_przyszlosc = df_cechy[df_cechy["Data"] >= teraz].reset_index(drop=True)
 
 df_prognoza = prognozuj(model, features_lista, df_cechy_przyszlosc, df_pm25_hist)
@@ -169,8 +254,7 @@ df_prognoza["Dzien"] = df_prognoza["Data"].dt.date
 prognoza_dobowa = df_prognoza.groupby("Dzien")["PM25_pred"].mean().reset_index()
 prognoza_dobowa.columns = ["Data", "PM25_srednia"]
 
-# wyswietlanie wynikow
-
+# wyświetlanie wyników
 col1, col2 = st.columns([2, 1])
 
 with col1:
@@ -183,7 +267,7 @@ with col1:
     if pm25_ok:
         fig.add_trace(go.Scatter(
             x=df_pm25_hist["Data"], y=df_pm25_hist["pm25"],
-            mode="lines", name="Dane rzeczywiste (ostatnie dni)",
+            mode="lines", name=f"Dane rzeczywiste ({stacja_pm25})",
             line=dict(color="black", dash="dash")
         ))
     fig.update_layout(
@@ -198,8 +282,6 @@ with col2:
         prognoza_dobowa.style.format({"PM25_srednia": "{:.1f}"}),
         use_container_width=True, hide_index=True
     )
-
-
 
 with st.expander("Zobacz surowe dane wejściowe (pogoda + PM2.5)"):
     tabela_pogoda = df_cechy[["Data", "temp_powietrza", "fwr_predkosc_wiatru",
