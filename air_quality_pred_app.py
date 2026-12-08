@@ -21,6 +21,7 @@ STACJE_GIOS = [
 ]
 MAX_WIEK_DANYCH_H = 6    # starsze dane uznajemy za brak danych
 MIN_POMIAROW_24H = 12    # minimum pomiarów z ostatniej doby, potrzebnych do cechy lag24
+DNI_MAX = 7              # prognoza zawsze liczona na tyle dni, suwak tylko ogranicza wyświetlanie
 
 LAT = 52.390879
 LON = 16.998053
@@ -206,25 +207,38 @@ def prognozuj(model, features_lista, df_cechy, df_pm25_historyczne):
 
     return pd.DataFrame(wyniki)
 
+
+@st.cache_data(ttl=3600, max_entries=3, show_spinner="Pobieranie danych i obliczanie prognozy na 7 dni...")
+def oblicz_prognoze(teraz):
+    """Pobiera dane, liczy cechy i prognozę na DNI_MAX dni.
+    Wynik jest buforowany (klucz zawiera bieżącą godzinę), więc zmiana suwaka
+    nie powoduje ponownych obliczeń."""
+    df_pogoda = pobierz_prognoze_pogody(LAT, LON, dni_wprzod=DNI_MAX)
+    df_pm25_hist, stacja_pm25, uwagi_stacji = pobierz_pm25_z_zapasem(
+        STACJE_GIOS, MAX_WIEK_DANYCH_H, MIN_POMIAROW_24H
+    )
+    df_cechy = przygotuj_cechy(df_pogoda)
+    df_cechy_przyszlosc = df_cechy[df_cechy["Data"] >= teraz].reset_index(drop=True)
+    df_prognoza = prognozuj(model, features_lista, df_cechy_przyszlosc, df_pm25_hist)
+    return df_prognoza, df_cechy, df_pm25_hist, stacja_pm25, uwagi_stacji
+
+
 # sidebar z ustawieniami i odświeżaniem
 with st.sidebar:
     st.header("Ustawienia")
-    dni = st.slider("Ilość dni", 1, 7, 7)
+    dni = st.slider("Ilość dni", 1, DNI_MAX, DNI_MAX)
     st.markdown("---")
     odswiez = st.button("Odśwież dane")
 
 if odswiez:
     st.cache_data.clear()
 
-# pobieranie danych
-with st.spinner("Pobieranie danych pogodowych..."):
-    df_pogoda = pobierz_prognoze_pogody(LAT, LON, dni_wprzod=dni)
+# czas lokalny (serwery Streamlit Cloud zwykle działają w UTC)
+teraz = pd.Timestamp.now(tz="Europe/Warsaw").tz_localize(None).floor("h")
 
-with st.spinner("Pobieranie ostatnich pomiarów PM2.5..."):
-    df_pm25_hist, stacja_pm25, uwagi_stacji = pobierz_pm25_z_zapasem(
-        STACJE_GIOS, MAX_WIEK_DANYCH_H, MIN_POMIAROW_24H
-    )
-    pm25_ok = stacja_pm25 is not None
+# prognoza na 7 dni liczona raz (potem pobierana z pamięci podręcznej)
+df_prognoza_pelna, df_cechy, df_pm25_hist, stacja_pm25, uwagi_stacji = oblicz_prognoze(teraz)
+pm25_ok = stacja_pm25 is not None
 
 if pm25_ok:
     if stacja_pm25 != STACJE_GIOS[0]["nazwa"]:
@@ -242,12 +256,9 @@ else:
         for powod in uwagi_stacji:
             st.write(powod)
 
-df_cechy = przygotuj_cechy(df_pogoda)
-# czas lokalny (serwery Streamlit Cloud zwykle działają w UTC)
-teraz = pd.Timestamp.now(tz="Europe/Warsaw").tz_localize(None).floor("h")
-df_cechy_przyszlosc = df_cechy[df_cechy["Data"] >= teraz].reset_index(drop=True)
-
-df_prognoza = prognozuj(model, features_lista, df_cechy_przyszlosc, df_pm25_hist)
+# wybór liczby dni: tylko filtrowanie gotowej prognozy (dni kalendarzowe, licząc od dzisiaj)
+granica = teraz.normalize() + pd.Timedelta(days=dni)
+df_prognoza = df_prognoza_pelna[df_prognoza_pelna["Data"] < granica].copy()
 
 # agregacja do wartości dobowych
 df_prognoza["Dzien"] = df_prognoza["Data"].dt.date
